@@ -482,7 +482,23 @@ if (economy.available()) {
 - 通过反射调用 Vault API，LiuLib 编译期不依赖 Vault；未安装 Vault 时 `available()=false`；
 - `withdraw`/`deposit` 返回 `Result`（成功、余额、金额、错误），金额非法或服务不可用时失败而不抛异常；
 - Vault 实现不一定线程安全，默认在主线程调用；
-- 若经济插件比 LiuLib 更晚加载，调用 `LiuLib.economy().refresh()`（或 `/liulib reload`）重新发现实现。
+- 若提供者注销、被替换或所属插件停用，实例接口停止请求。异步实例接口收到成功回执时若原注册已失效则返回 UNKNOWN。显式传入提供者的静态接口由调用者在提交和交付前核对注册状态。
+- 若经济插件比 LiuLib 更晚加载或被替换，调用 `LiuLib.economy().refresh()`（或 `/liulib reload`）重新发现实现。
+
+### 可选的异步确认
+
+旧 `withdraw` 和 `deposit` 保留 Vault 同步回执语义。`Result.amount()` 表示请求额。成功回执金额缺失、不符或提供者已失效时，返回失败并提示核对，可能已有资金变动，禁止自动重试。部分提供者会先返回成功，后台写库稍后才结束。涉及发货应优先使用 `EconomyService.transferConfirmedAsync(UUID, double, boolean)`。最后一个参数为 true 时存款，false 时扣款。已持有原 Vault 提供者的调用方可使用同名静态重载，首参数为提供者对象，在扣款和退款时传入同一实例。
+
+调用前可用 `supportsConfirmedTransfers()` 展示能力。能力探测失败也会返回 false，不宜仅凭此结果绕回同步扣款。新接口不主动走普通 Vault，不创建账户，要求已有 UUID、有限正数及提供者可精确表示的金额。返回 `CompletionStage<EconomyService.TransferStatus>`。
+
+| 回执 | 调用方处理 |
+| --- | --- |
+| CONFIRMED | 成功且金额一致。切回玩家线程复核会话、库存、权限和报价，再交付一次 |
+| REJECTED | 参数不符合要求或提供者明确拒付，不发货 |
+| UNKNOWN | 异常、回执不完整、金额不符或 30 秒未返回。保留流水核对，禁止自动重试、退款、发货或改走普通 Vault |
+| UNSUPPORTED | 提供者缺失或不支持扩展。未调用写接口 |
+
+调用入口遵循提供者的线程约束，回调线程不固定。禁止在服务器主线程或经济账户队列中等待 Future。超时不会取消提供者的后台写入。经济提交与业务发货不在同一数据库事务内，调用方仍需记录订单并处理关服中断。
 
 ---
 
@@ -702,6 +718,7 @@ if (sparrow.available()) {
 }
 ```
 
+- 玩家实体线程上用 `sparrow.currentWindowToken(player)` 获取本库 Sparrow 实际打开的窗口，未打开返回 null。记录非空对象，异步完成后在实体线程通过 `==` 比较身份再刷新。原版库存或其它独立 Sparrow 实例需另行判断。
 - `SparrowUi` 已内置并 relocate 到 `com.liuxingyu.liulib.libs.sparrow.ui`，不会与其它插件冲突；
 - 业务插件**不需要**直接依赖 Sparrow API，菜单只接收 `ItemStack` 与 `MenuClick`；
 - `open(player)` 返回 false 时，调用方回退原版 GUI；

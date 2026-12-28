@@ -9,14 +9,14 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.HandlerList;
 import org.bukkit.plugin.java.JavaPlugin;
 
-import java.util.ArrayList;
+import java.util.Queue;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -46,7 +46,7 @@ public final class PlaytimeService {
     /** 单次 tick 最多补记 120 秒，避免服务器时间被手动调整后一次性写入巨量时长。 */
     private static final long MAX_CREDIT_MILLIS = 120_000L;
 
-    private record PendingWrite(UUID uuid, String name, String day, long seconds) {
+    record PendingWrite(UUID uuid, String name, String day, long seconds) {
     }
 
     private record CachedTop(List<PlaytimeEntry> entries, long expiresAt) {
@@ -87,7 +87,7 @@ public final class PlaytimeService {
     private final Map<UUID, CompletableFuture<Void>> lastWrites = new ConcurrentHashMap<>();
     private final Set<CompletableFuture<Void>> inflight = new CopyOnWriteArraySet<>();
     private final Map<String, CachedTop> topCache = new ConcurrentHashMap<>();
-    private final List<PendingWrite> retries = new CopyOnWriteArrayList<>();
+    private final Queue<PendingWrite> retries = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
 
@@ -209,8 +209,11 @@ public final class PlaytimeService {
             credit(session, now);
             flushSession(session, true, true);
         }
-        processRetries(true);
         awaitInflight(settings.quitFlushTimeoutMillis());
+        processRetries(true);
+        for (PendingWrite write : retries) {
+            logger.severe("关服时在线时长未确认，请核对 " + write.uuid() + " " + write.day() + " " + write.seconds() + " 秒");
+        }
 
         PlaytimeStore current = store;
         if (current != null) {
@@ -450,9 +453,7 @@ public final class PlaytimeService {
         }
         CompletableFuture<Void> future = scheduler.async(() -> writeDirect(write));
         lastWrites.put(write.uuid(), future);
-        inflight.add(future);
-        future.whenComplete((ignored, error) -> {
-            inflight.remove(future);
+        CompletableFuture<Void> settled = future.whenComplete((ignored, error) -> {
             lastWrites.remove(write.uuid(), future);
             if (error != null) {
                 retries.add(write);
@@ -463,6 +464,8 @@ public final class PlaytimeService {
                 topCache.clear();
             }
         });
+        inflight.add(settled);
+        settled.whenComplete((ignored, error) -> inflight.remove(settled));
     }
 
     private void writeDirect(PendingWrite write) {
@@ -478,27 +481,29 @@ public final class PlaytimeService {
         }
     }
 
-    private void processRetries(boolean direct) {
-        if (retries.isEmpty()) {
-            return;
-        }
-        List<PendingWrite> pending = new ArrayList<>(retries);
-        retries.clear();
-        for (PendingWrite write : pending) {
-            PlaytimeStore current = store;
-            if (current == null) {
-                return;
-            }
+    private synchronized void processRetries(boolean direct) {
+        if (retryBatch(retries, store, direct, logger)) topCache.clear();
+    }
+
+    /** Only one consumer drains a bounded snapshot. Producers can continue appending while IO runs. */
+    static boolean retryBatch(Queue<PendingWrite> retries, PlaytimeStore store, boolean direct, Logger logger) {
+        if (store == null) return false;
+        boolean wrote = false;
+        for (int remaining = retries.size(); remaining > 0; remaining--) {
+            PendingWrite write = retries.poll();
+            if (write == null) break;
             try {
-                current.add(write.uuid(), write.name(), write.day(), write.seconds());
+                store.add(write.uuid(), write.name(), write.day(), write.seconds());
+                wrote = true;
             } catch (Exception error) {
                 retries.add(write);
                 if (direct) {
                     logger.log(Level.WARNING, "在线时长重试写入失败: " + write.uuid(), error);
                 }
-                return;
+                break;
             }
         }
+        return wrote;
     }
 
     private void awaitInflight(int timeoutMillis) {

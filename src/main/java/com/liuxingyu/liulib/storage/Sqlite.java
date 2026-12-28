@@ -193,10 +193,10 @@ public final class Sqlite implements AutoCloseable {
         worker.shutdown();
         try {
             if (!worker.awaitTermination(5, TimeUnit.SECONDS)) {
-                worker.shutdownNow();
+                QueuedSqlTask.stopNow(worker);
             }
         } catch (InterruptedException error) {
-            worker.shutdownNow();
+            QueuedSqlTask.stopNow(worker);
             Thread.currentThread().interrupt();
         }
     }
@@ -270,7 +270,8 @@ public final class Sqlite implements AutoCloseable {
     /** 事务；回调抛异常时自动回滚。 */
     public <T> T transaction(SqlFunction<T> action) {
         return withConnection(connection -> {
-            boolean previousAutoCommit = connection.getAutoCommit();
+            // This method owns the connection until close. Never enable auto-commit after
+            // a failed rollback: JDBC would commit a partial transaction instead.
             connection.setAutoCommit(false);
             try {
                 T result = action.apply(connection);
@@ -289,12 +290,6 @@ public final class Sqlite implements AutoCloseable {
                     throw runtime;
                 }
                 throw new SQLException(error);
-            } finally {
-                try {
-                    connection.setAutoCommit(previousAutoCommit);
-                } catch (SQLException ignored) {
-                    // 连接即将关闭
-                }
             }
         });
     }
@@ -315,14 +310,14 @@ public final class Sqlite implements AutoCloseable {
             return future;
         }
         try {
-            worker.execute(() -> {
+            worker.execute(new QueuedSqlTask(future, () -> {
                 try {
                     task.run();
                     future.complete(null);
                 } catch (Throwable error) {
                     future.completeExceptionally(error);
                 }
-            });
+            }));
         } catch (RejectedExecutionException error) {
             future.completeExceptionally(error);
         }

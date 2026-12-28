@@ -39,6 +39,7 @@ public final class LiuLibScheduler {
     private final Logger logger;
     private final Set<ScheduledTask> tasks = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final Set<CompletableFuture<?>> waiting = ConcurrentHashMap.newKeySet();
     private final boolean folia;
 
     public LiuLibScheduler(Plugin plugin) {
@@ -72,36 +73,45 @@ public final class LiuLibScheduler {
 
     /** 异步执行，返回的 Future 可用于串接后续逻辑；异常会记录并传给 Future。 */
     public CompletableFuture<Void> async(Runnable action) {
-        CompletableFuture<Void> future = new CompletableFuture<>();
+        return submitAsync(() -> {
+            action.run();
+            return null;
+        });
+    }
+
+    /** 异步执行并返回结果。 */
+    public <T> CompletableFuture<T> async(Supplier<T> supplier) {
+        return submitAsync(supplier);
+    }
+
+    private <T> CompletableFuture<T> submitAsync(Supplier<T> supplier) {
+        CompletableFuture<T> future = new CompletableFuture<>();
+        waiting.add(future);
         if (isClosed()) {
-            future.completeExceptionally(new IllegalStateException("调度器已关闭"));
+            rejectIfWaiting(future);
             return future;
         }
         try {
             plugin.getServer().getAsyncScheduler().runNow(plugin, task -> {
+                // shutdown 与工作线程只能有一个取得尚未开始的任务。
+                if (!waiting.remove(future)) return;
                 try {
-                    action.run();
-                    future.complete(null);
+                    future.complete(supplier.get());
                 } catch (Throwable error) {
                     logger.log(Level.WARNING, "异步任务异常", error);
                     future.completeExceptionally(error);
                 }
             });
         } catch (Throwable error) {
-            future.completeExceptionally(error);
+            if (waiting.remove(future)) future.completeExceptionally(error);
         }
         return future;
     }
 
-    /** 异步执行并返回结果。 */
-    public <T> CompletableFuture<T> async(Supplier<T> supplier) {
-        CompletableFuture<T> future = new CompletableFuture<>();
-        async(() -> future.complete(supplier.get())).whenComplete((ignored, error) -> {
-            if (error != null) {
-                future.completeExceptionally(error);
-            }
-        });
-        return future;
+    private void rejectIfWaiting(CompletableFuture<?> future) {
+        if (waiting.remove(future)) {
+            future.completeExceptionally(new IllegalStateException("调度器已关闭，任务尚未开始"));
+        }
     }
 
     /** 异步延迟执行（tick）。 */
@@ -195,8 +205,7 @@ public final class LiuLibScheduler {
             return false;
         }
         try {
-            entity.getScheduler().run(plugin, ignored -> runSafely(action), null);
-            return true;
+            return entity.getScheduler().run(plugin, ignored -> runSafely(action), null) != null;
         } catch (Throwable error) {
             logger.log(Level.FINE, "提交实体任务失败", error);
             return false;
@@ -283,6 +292,7 @@ public final class LiuLibScheduler {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
+        waiting.forEach(this::rejectIfWaiting);
         for (ScheduledTask task : tasks) {
             try {
                 task.cancel();

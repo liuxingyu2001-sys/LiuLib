@@ -185,10 +185,10 @@ public final class MySql implements AutoCloseable {
             worker.shutdown();
             try {
                 if (!worker.awaitTermination(5, TimeUnit.SECONDS)) {
-                    worker.shutdownNow();
+                    QueuedSqlTask.stopNow(worker);
                 }
             } catch (InterruptedException error) {
-                worker.shutdownNow();
+                QueuedSqlTask.stopNow(worker);
                 Thread.currentThread().interrupt();
             }
         }
@@ -270,7 +270,8 @@ public final class MySql implements AutoCloseable {
     /** 事务；回调抛异常时自动回滚。 */
     public <T> T transaction(SqlFunction<T> action) {
         return withConnection(connection -> {
-            boolean previousAutoCommit = connection.getAutoCommit();
+            // This method owns the connection until close. Never enable auto-commit after
+            // a failed rollback: JDBC would commit a partial transaction instead.
             connection.setAutoCommit(false);
             try {
                 T result = action.apply(connection);
@@ -289,12 +290,6 @@ public final class MySql implements AutoCloseable {
                     throw runtime;
                 }
                 throw new SQLException(error);
-            } finally {
-                try {
-                    connection.setAutoCommit(previousAutoCommit);
-                } catch (SQLException ignored) {
-                    // 连接归还池时会重置
-                }
             }
         });
     }
@@ -333,7 +328,7 @@ public final class MySql implements AutoCloseable {
             return future;
         }
         try {
-            worker.execute(() -> {
+            worker.execute(new QueuedSqlTask(future, () -> {
                 try {
                     task.run();
                     future.complete(null);
@@ -341,7 +336,7 @@ public final class MySql implements AutoCloseable {
                     logger.log(Level.WARNING, "MySQL 异步写任务失败", error);
                     future.completeExceptionally(error);
                 }
-            });
+            }));
         } catch (RejectedExecutionException error) {
             logger.warning("MySQL 写队列已满，本次写入被丢弃");
             future.completeExceptionally(error);
@@ -358,13 +353,13 @@ public final class MySql implements AutoCloseable {
             return future;
         }
         try {
-            worker.execute(() -> {
+            worker.execute(new QueuedSqlTask(future, () -> {
                 try {
                     future.complete(supplier.get());
                 } catch (Throwable error) {
                     future.completeExceptionally(error);
                 }
-            });
+            }));
         } catch (RejectedExecutionException error) {
             future.completeExceptionally(error);
         }

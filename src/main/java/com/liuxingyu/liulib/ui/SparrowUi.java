@@ -9,6 +9,7 @@ import net.momirealms.sparrow.ui.pane.NormalPane;
 import net.momirealms.sparrow.ui.pane.PaneSize;
 import net.momirealms.sparrow.ui.window.NormalWindow;
 import net.momirealms.sparrow.ui.window.Window;
+import net.momirealms.sparrow.ui.window.WindowManager;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.Plugin;
@@ -107,6 +108,15 @@ public final class SparrowUi {
         return new MenuBuilder(this, title == null ? Component.text("Menu") : Component.text(title), rows);
     }
 
+    /**
+     * 在玩家实体线程读取当前实际打开的 Sparrow 窗口。无窗口返回 null。
+     * 仅用对象身份比较，不能缓存为玩家标识，也不能用于判断原版背包界面。
+     */
+    public Object currentWindowToken(Player player) {
+        if (player == null || !available()) return null;
+        return WindowManager.getInstance().current(player);
+    }
+
     /** 关闭本类打开的菜单。 */
     public void close(Player player) {
         if (player == null) {
@@ -186,19 +196,33 @@ public final class SparrowUi {
             if (window == null) {
                 return false;
             }
-            Window previous = windows.put(player.getUniqueId(), window);
-            if (previous != null) {
-                try {
-                    previous.close();
-                } catch (RuntimeException ignored) {
-                    // 旧窗口可能已关闭
-                }
-            }
-            window.open();
+            openTracked(player.getUniqueId(), window);
             return true;
         } catch (Throwable error) {
             logger.log(Level.WARNING, "打开 Sparrow 菜单失败，调用方应回退原版界面", error);
             return false;
+        }
+    }
+
+    void openTracked(UUID viewer, Window window) {
+        window.addCloseHandler(reason -> windows.remove(viewer, window));
+        Window previous = windows.put(viewer, window);
+        if (previous != null) {
+            try {
+                previous.close();
+            } catch (RuntimeException ignored) {
+                // 旧窗口可能已关闭
+            }
+        }
+        try {
+            window.open().whenComplete((result, error) -> {
+                if (error != null || result == Window.OpenResult.VIEWER_UNAVAILABLE) {
+                    windows.remove(viewer, window);
+                }
+            });
+        } catch (RuntimeException | Error failure) {
+            windows.remove(viewer, window);
+            throw failure;
         }
     }
 

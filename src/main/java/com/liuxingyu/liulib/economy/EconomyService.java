@@ -11,6 +11,10 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -87,7 +91,6 @@ public final class EconomyService {
                     Object instance = provider.getProvider();
                     if (instance != null && type.isInstance(instance)) {
                         this.economyClass = type;
-                        this.economy = instance;
                         this.isEnabledMethod = type.getMethod("isEnabled");
                         this.getBalanceMethod = type.getMethod("getBalance", OfflinePlayer.class);
                         this.hasMethod = type.getMethod("has", OfflinePlayer.class, double.class);
@@ -98,6 +101,7 @@ public final class EconomyService {
                         this.formatMethod = optionalMethod(type, "format", double.class);
                         this.currencySingularMethod = optionalMethod(type, "currencyNameSingular");
                         this.currencyPluralMethod = optionalMethod(type, "currencyNamePlural");
+                        this.economy = instance;
                     }
                 }
             }
@@ -117,15 +121,31 @@ public final class EconomyService {
 
     /** Vault 经济实现是否可用且启用。 */
     public boolean available() {
-        Object instance = economy;
+        return available(economy);
+    }
+
+    private boolean available(Object instance) {
         Method method = isEnabledMethod;
-        if (instance == null || method == null) {
-            return false;
-        }
+        if (method == null || registration(instance) == null) return false;
         try {
             return Boolean.TRUE.equals(method.invoke(instance));
-        } catch (Throwable error) {
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
             return false;
+        }
+    }
+
+    // 回执可能来自钱包工作线程。这里只读取服务注册，避免在回调线程调用第三方 Vault 实现。
+    private RegisteredServiceProvider<?> registration(Object instance) {
+        Class<?> type = economyClass;
+        if (type == null || instance == null) return null;
+        try {
+            ServicesManager manager = plugin == null
+                    ? Bukkit.getServicesManager() : plugin.getServer().getServicesManager();
+            RegisteredServiceProvider<?> current = manager.getRegistration(type);
+            return current != null && current.getProvider() == instance && current.getPlugin().isEnabled()
+                    ? current : null;
+        } catch (RuntimeException | LinkageError error) {
+            return null;
         }
     }
 
@@ -134,11 +154,12 @@ public final class EconomyService {
     // ==================================================================
 
     public double balance(OfflinePlayer player) {
-        if (player == null || !available()) {
+        Object provider = economy;
+        if (player == null || !available(provider)) {
             return 0.0D;
         }
         try {
-            Object value = getBalanceMethod.invoke(economy, player);
+            Object value = getBalanceMethod.invoke(provider, player);
             return value instanceof Number number ? number.doubleValue() : 0.0D;
         } catch (Throwable error) {
             logFailure("读取余额", error);
@@ -147,11 +168,12 @@ public final class EconomyService {
     }
 
     public boolean has(OfflinePlayer player, double amount) {
-        if (player == null || !available() || !validAmount(amount)) {
+        Object provider = economy;
+        if (player == null || !available(provider) || !validAmount(amount)) {
             return false;
         }
         try {
-            return Boolean.TRUE.equals(hasMethod.invoke(economy, player, amount));
+            return Boolean.TRUE.equals(hasMethod.invoke(provider, player, amount));
         } catch (Throwable error) {
             logFailure("检查余额", error);
             return false;
@@ -161,6 +183,77 @@ public final class EconomyService {
     // ==================================================================
     // 写入
     // ==================================================================
+
+    /** UNKNOWN 可能已记账，禁止自动重试、补偿或退回旧 Vault 接口。 */
+    public enum TransferStatus { CONFIRMED, REJECTED, UNKNOWN, UNSUPPORTED }
+
+    /** 仅用于显示能力，实际操作必须判断 transferConfirmedAsync 的结果。 */
+    public boolean supportsConfirmedTransfers() {
+        Object provider = economy;
+        if (!available(provider)) return false;
+        try {
+            Method probe = optionalMethod(provider.getClass(), "supportsConfirmedTransfers");
+            return probe != null && Boolean.TRUE.equals(probe.invoke(provider));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+            return false;
+        }
+    }
+
+    /** 按 UUID 请求精确金额，deposit 为 true 表示存款。回调线程未指定。 */
+    public CompletionStage<TransferStatus> transferConfirmedAsync(UUID playerId, double amount, boolean deposit) {
+        Object provider = economy;
+        RegisteredServiceProvider<?> source = available(provider) ? registration(provider) : null;
+        return transferConfirmedAsync(source != null ? provider : null, playerId, amount, deposit)
+                .thenApply(status -> status == TransferStatus.CONFIRMED && registration(provider) != source
+                        ? TransferStatus.UNKNOWN : status);
+    }
+
+    /** 已持有 Vault 提供者的插件可以固定同一提供者扣款与退款。不会调用旧 Vault 写接口。 */
+    public static CompletionStage<TransferStatus> transferConfirmedAsync(
+            Object provider, UUID playerId, double amount, boolean deposit) {
+        if (playerId == null || !validAmount(amount)) return CompletableFuture.completedFuture(TransferStatus.REJECTED);
+        if (provider == null) return CompletableFuture.completedFuture(TransferStatus.UNSUPPORTED);
+        try {
+            Class<?> type = provider.getClass();
+            Method probe = optionalMethod(type, "supportsConfirmedTransfers");
+            if (probe == null || Boolean.FALSE.equals(probe.invoke(provider))) {
+                return CompletableFuture.completedFuture(TransferStatus.UNSUPPORTED);
+            }
+            if (probe.getReturnType() != boolean.class) return CompletableFuture.completedFuture(TransferStatus.REJECTED);
+            Method normalize = optionalMethod(type, "normalizeTransferAmount", double.class);
+            if (normalize != null && (!(normalize.invoke(provider, amount) instanceof Number value)
+                    || value.doubleValue() != amount)) {
+                return CompletableFuture.completedFuture(TransferStatus.REJECTED);
+            }
+            Method transfer = type.getMethod("transferConfirmedAsync", UUID.class, double.class, boolean.class);
+            Object request = transfer.invoke(provider, playerId, amount, deposit);
+            if (request instanceof CompletionStage<?> stage) {
+                CompletableFuture<TransferStatus> result = new CompletableFuture<>();
+                stage.whenComplete((response, failure) -> result.complete(
+                        failure == null ? classify(response, amount) : TransferStatus.UNKNOWN));
+                return result.completeOnTimeout(TransferStatus.UNKNOWN, 30, TimeUnit.SECONDS);
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+            // 调用可能已进入提供者，绝不能回退同步接口。
+        }
+        return CompletableFuture.completedFuture(TransferStatus.UNKNOWN);
+    }
+
+    private static TransferStatus classify(Object response, double amount) {
+        if (response == null) return TransferStatus.UNKNOWN;
+        try {
+            Object type = response.getClass().getField("type").get(response);
+            if (!(type instanceof Enum<?> status)) return TransferStatus.UNKNOWN;
+            if (status.name().equals("FAILURE")) return TransferStatus.REJECTED;
+            if (status.name().equals("SUCCESS") && responseSuccess(response)
+                    && responseDouble(response, "amount", Double.NaN) == amount) {
+                return TransferStatus.CONFIRMED;
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+            // 回执不完整，需要查账。
+        }
+        return TransferStatus.UNKNOWN;
+    }
 
     public Result withdraw(OfflinePlayer player, double amount) {
         return invokeResponse(withdrawMethod, player, amount, "扣款");
@@ -177,13 +270,22 @@ public final class EconomyService {
         if (!validAmount(amount)) {
             return Result.failure(balance(player), amount, "金额必须为正数");
         }
-        if (!available() || method == null) {
+        Object provider = economy;
+        if (!available(provider) || method == null) {
             return Result.failure(balance(player), amount, "经济服务不可用");
         }
         try {
-            Object response = method.invoke(economy, player, amount);
+            Object response = method.invoke(provider, player, amount);
             boolean success = responseSuccess(response);
-            double returnedBalance = responseDouble(response, "balance", balance(player));
+            double returnedBalance = responseDouble(response, "balance", Double.NaN);
+            if (!Double.isFinite(returnedBalance)) returnedBalance = balance(player);
+            double actual = responseDouble(response, "amount", Double.NaN);
+            if (success && (actual != amount || !available(provider))) {
+                String detail = action + "回执金额不符或提供者已变更，请核对流水，禁止自动重试。请求 "
+                        + amount + "，回执 " + actual;
+                logger.warning(detail + "，玩家 " + player.getUniqueId());
+                return Result.failure(returnedBalance, amount, detail);
+            }
             String error = responseString(response, "errorMessage");
             return new Result(success, returnedBalance, amount, error);
         } catch (Throwable error) {
@@ -197,9 +299,10 @@ public final class EconomyService {
     // ==================================================================
 
     public String format(double amount) {
-        if (formatMethod != null && available()) {
+        Object provider = economy;
+        if (formatMethod != null && available(provider)) {
             try {
-                Object value = formatMethod.invoke(economy, amount);
+                Object value = formatMethod.invoke(provider, amount);
                 if (value != null) {
                     return value.toString();
                 }
@@ -219,9 +322,10 @@ public final class EconomyService {
     }
 
     private String invokeString(Method method, String fallback) {
-        if (method != null && available()) {
+        Object provider = economy;
+        if (method != null && available(provider)) {
             try {
-                Object value = method.invoke(economy);
+                Object value = method.invoke(provider);
                 if (value != null) {
                     return value.toString();
                 }
