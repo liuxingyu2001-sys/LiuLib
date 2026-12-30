@@ -817,3 +817,21 @@ pattern.emit(frame, origin.getYaw(), (x, y, z, point) ->
 ```
 
 `points(frame)` 给出当前帧采样数量。若有多场并行，建议按观众距离、包量预算裁剪再发送。无需按观众过滤时可调用 `drawFrame(world, origin, frame)`。图层不会自行创建调度任务。
+
+### 局部轨迹采样
+
+`com.liuxingyu.liulib.fx.ParticleStroke` 提供线段 `line`、刀锋 `crescent`、圆弧 `arc`、螺旋 `spiral`、立面多边形 `polygon` 和折线闪电 `bolt`。输入角度均为弧度。采样结果只含局部横向、向上、向前坐标与点序号，调用方自行选择粒子和观众。一个动作同一帧的几何可在多个观众之间共用。折线使用相同参数和种子时可以重现，便于叠加亮芯和外晕。
+
+```java
+double yaw = Math.toRadians(origin.getYaw());
+double sin = Math.sin(yaw);
+double cos = Math.cos(yaw);
+ParticleStroke.arc(24, 3.0, -Math.PI / 4, Math.PI / 2, .12,
+    (side, up, forward, index) -> {
+        double x = origin.getX() + side * cos - forward * sin;
+        double z = origin.getZ() + forward * cos + side * sin;
+        viewer.spawnParticle(Particle.END_ROD, x, origin.getY() + 1 + up, z, 1, 0, 0, 0, 0);
+    });
+```
+
+每条轨迹最多 512 个采样点，参数必须有限。坐标计算不依赖 Bukkit。示例中的玩家与世界操作仍需在有效的服务端线程执行。
