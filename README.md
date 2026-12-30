@@ -802,3 +802,18 @@ item: "lib:gift:spring_2026*3" # 支持 *数量
 
 解析规则：`parse()` 先看已注册前缀（大小写不敏感），命中则生成 `ItemSpec.Source.CUSTOM`；
 `build()` 调解析器返回的物品（`null` = 构建失败），`configString()` 保留原串、`canonicalId()` 为 null。
+
+## 可配置粒子图层
+
+包 `com.liuxingyu.liulib.fx` 提供独立于游戏业务的粒子模板。加载配置时调用 `ParticlePatternConfig.compile(section.get("图层名"), "图层名")`，返回可重复使用的 `ParticlePattern`。格式沿用 mcSkills 的环、螺旋与预设，支持延迟、持续时间、半径、采样点、旋转和渐变色。调用方决定目标、时机、范围和伤害。
+
+```java
+var pattern = ParticlePatternConfig.compile(config.get("起手"), "起手");
+int frames = pattern.frameCount();
+// 在自己的区域调度器逐刻传入 frame，取值为 0 到 frames - 1。
+pattern.emit(frame, origin.getYaw(), (x, y, z, point) ->
+    viewer.spawnParticle(point.particle(), origin.getX()+x, origin.getY()+y, origin.getZ()+z,
+            point.count(), point.spreadX(), point.spreadY(), point.spreadZ(), point.speed(), point.dust()));
+```
+
+`points(frame)` 给出当前帧采样数量。若有多场并行，建议按观众距离、包量预算裁剪再发送。无需按观众过滤时可调用 `drawFrame(world, origin, frame)`。图层不会自行创建调度任务。
